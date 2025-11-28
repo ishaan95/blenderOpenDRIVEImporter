@@ -18,7 +18,7 @@ int main(int argc, char** argv)
         return -1;
     }
     odr::OpenDriveMap odr_map(argv[1]);
-    const double      eps = 0.1;
+    const double eps = 0.1;
 
     std::vector<odr::Vec3D> lane_pts;
     std::vector<odr::Vec3D> roadmark_pts;
@@ -46,21 +46,28 @@ int main(int argc, char** argv)
         }
     }
 
-    printf("Finished, got %lu lane points, %lu roadmark points\n", lane_pts.size(), roadmark_pts.size());
+    // Fix printf format to match size_type
+    printf("Finished, got %llu lane points, %llu roadmark points\n",
+           static_cast<unsigned long long>(lane_pts.size()),
+           static_cast<unsigned long long>(roadmark_pts.size()));
 
     odr::RoadNetworkMesh road_network_mesh = odr_map.get_road_network_mesh(eps);
 
+    // Use public member variables instead of get_*_mesh() methods
     std::ofstream lanes_file("../output/lanes.obj");
-    lanes_file << road_network_mesh.get_lanes_mesh().get_obj() << std::endl;
+    lanes_file << road_network_mesh.lanes_mesh.get_obj() << std::endl;
     lanes_file.close();
+    std::cout << "Saved lanes.obj successfully." << std::endl;
 
     std::ofstream objects_file("../output/objects.obj");
-    objects_file << road_network_mesh.get_roadobjects_mesh().get_obj() << std::endl;
+    objects_file << road_network_mesh.road_objects_mesh.get_obj() << std::endl;
     objects_file.close();
+    std::cout << "Saved objects.obj successfully." << std::endl;
 
     std::ofstream roadmarkings_file("../output/roadmarkings.obj");
-    roadmarkings_file << road_network_mesh.get_roadmarks_mesh().get_obj() << std::endl;
+    roadmarkings_file << road_network_mesh.roadmarks_mesh.get_obj() << std::endl;
     roadmarkings_file.close();
+    std::cout << "Saved roadmarkings.obj successfully." << std::endl;
 
     return 0;
 }

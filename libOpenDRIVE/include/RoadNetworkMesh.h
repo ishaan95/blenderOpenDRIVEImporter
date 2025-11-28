@@ -2,12 +2,14 @@
 #include "Mesh.h"
 
 #include <array>
+#include <cstddef>
 #include <map>
 #include <string>
 #include <vector>
 
 namespace odr
 {
+
 struct RoadsMesh : public Mesh3D
 {
     RoadsMesh() = default;
@@ -56,16 +58,22 @@ struct RoadObjectsMesh : public RoadsMesh
     std::map<size_t, std::string> road_object_start_indices;
 };
 
+struct RoadSignalsMesh : public RoadsMesh
+{
+    std::string           get_road_signal_id(const std::size_t vert_idx) const;
+    std::array<size_t, 2> get_idx_interval_signal(const std::size_t vert_idx) const;
+
+    std::map<size_t, std::string> road_signal_start_indices;
+};
+
 struct RoadNetworkMesh
 {
     Mesh3D get_mesh() const;
-    Mesh3D RoadNetworkMesh::get_roadmarks_mesh() const;
-    Mesh3D RoadNetworkMesh::get_roadobjects_mesh() const;
-    Mesh3D RoadNetworkMesh::get_lanes_mesh() const;
 
     LanesMesh       lanes_mesh;
     RoadmarksMesh   roadmarks_mesh;
     RoadObjectsMesh road_objects_mesh;
+    RoadSignalsMesh road_signals_mesh;
 };
 
 } // namespace odr

@@ -8,51 +8,87 @@
 #include "Junction.h"
 #include "Lane.h"
 #include "LaneSection.h"
+#include "LaneValidityRecord.h"
+#include "Log.hpp"
 #include "Math.hpp"
 #include "RefLine.h"
 #include "Road.h"
 #include "RoadMark.h"
 #include "RoadObject.h"
+#include "RoadSignal.h"
 #include "Utils.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <climits>
 #include <cmath>
+#include <cstddef>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <set>
 #include <stdexcept>
-#include <stdio.h>
 #include <string>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
 namespace odr
 {
+
+std::vector<LaneValidityRecord> extract_lane_validity_records(const pugi::xml_node& xml_node)
+{
+    std::vector<LaneValidityRecord> lane_validities;
+    for (const auto& validity_node : xml_node.children("validity"))
+    {
+        LaneValidityRecord lane_validity{validity_node.attribute("fromLane").as_int(INT_MIN), validity_node.attribute("toLane").as_int(INT_MAX)};
+
+        // fromLane should not be greater than toLane, since the standard defines them as follows:
+        // fromLane - the minimum ID of lanes for which the object is valid
+        // toLane - the maximum ID of lanes for which the object is valid
+        // If we find such a violation, we set both IDs to 0 which means the
+        // object is only applicable to the centerlane.
+        odr::check_and_repair(
+            lane_validity.from_lane <= lane_validity.to_lane,
+            [&]()
+            {
+                lane_validity.from_lane = 0;
+                lane_validity.to_lane = 0;
+            },
+            "Lane::validity::fromLane %d > Lane::validity::toLane %d, set to 0",
+            lane_validity.from_lane,
+            lane_validity.to_lane);
+
+        lane_validities.push_back(std::move(lane_validity));
+    }
+    return lane_validities;
+}
+
 OpenDriveMap::OpenDriveMap(const std::string& xodr_file,
                            const bool         center_map,
                            const bool         with_road_objects,
                            const bool         with_lateral_profile,
                            const bool         with_lane_height,
                            const bool         abs_z_for_for_local_road_obj_outline,
-                           const bool         fix_spiral_edge_cases) :
+                           const bool         fix_spiral_edge_cases,
+                           const bool         with_road_signals) :
     xodr_file(xodr_file)
 {
-    pugi::xml_parse_result result = this->xml_doc.load_file(xodr_file.c_str());
-    if (!result)
-        printf("%s\n", result.description());
+    pugi::xml_document           xml_doc;
+    const pugi::xml_parse_result xml_parse_result = xml_doc.load_file(xodr_file.c_str());
+    if (!xml_parse_result)
+        log::error("Error parsing xml: %s", xml_parse_result.description());
 
-    pugi::xml_node odr_node = this->xml_doc.child("OpenDRIVE");
+    const pugi::xml_node odr_node = xml_doc.child("OpenDRIVE");
 
-    if (auto geoReference_node = odr_node.child("header").child("geoReference"))
+    if (const auto geoReference_node = odr_node.child("header").child("geoReference"))
         this->proj4 = geoReference_node.text().as_string("");
 
     std::size_t cnt = 1;
     if (center_map)
     {
-        for (pugi::xml_node road_node : odr_node.children("road"))
+        for (const pugi::xml_node road_node : odr_node.children("road"))
         {
-            for (pugi::xml_node geometry_hdr_node : road_node.child("planView").children("geometry"))
+            for (const pugi::xml_node geometry_hdr_node : road_node.child("planView").children("geometry"))
             {
                 const double x0 = geometry_hdr_node.attribute("x").as_double(0.0);
                 this->x_offs = this->x_offs + ((x0 - this->x_offs) / cnt);
@@ -63,23 +99,25 @@ OpenDriveMap::OpenDriveMap(const std::string& xodr_file,
         }
     }
 
-    for (pugi::xml_node junction_node : odr_node.children("junction"))
+    for (const pugi::xml_node junction_node : odr_node.children("junction"))
     {
         /* make junction */
         const std::string junction_id = junction_node.attribute("id").as_string("");
 
         Junction& junction =
             this->id_to_junction.insert({junction_id, Junction(junction_node.attribute("name").as_string(""), junction_id)}).first->second;
-        junction.xml_node = junction_node;
 
-        for (pugi::xml_node connection_node : junction_node.children("connection"))
+        for (const pugi::xml_node connection_node : junction_node.children("connection"))
         {
             std::string contact_point_str = connection_node.attribute("contactPoint").as_string("");
-            CHECK_AND_REPAIR(contact_point_str == "start" || contact_point_str == "end",
-                             "Junction::Connection::contactPoint invalid value",
-                             contact_point_str = "start"); // default to start
+            odr::check_and_repair(
+                contact_point_str == "start" || contact_point_str == "end",
+                [&]() { contact_point_str = "start"; },
+                "Junction #%s: unknown connection::contactPoint '%s', set to 'start'",
+                junction_id.c_str(),
+                contact_point_str.c_str());
             const JunctionConnection::ContactPoint junction_conn_contact_point =
-                (contact_point_str == "start") ? JunctionConnection::ContactPoint_Start : JunctionConnection::ContactPoint_End;
+                (contact_point_str == "start") ? JunctionConnection::ContactPoint::Start : JunctionConnection::ContactPoint::End;
 
             const std::string   junction_connection_id = connection_node.attribute("id").as_string("");
             JunctionConnection& junction_connection = junction.id_to_connection
@@ -90,25 +128,25 @@ OpenDriveMap::OpenDriveMap(const std::string& xodr_file,
                                                                                       junction_conn_contact_point)})
                                                           .first->second;
 
-            for (pugi::xml_node lane_link_node : connection_node.children("laneLink"))
+            for (const pugi::xml_node lane_link_node : connection_node.children("laneLink"))
             {
-                JunctionLaneLink lane_link(lane_link_node.attribute("from").as_int(0), lane_link_node.attribute("to").as_int(0));
+                const JunctionLaneLink lane_link(lane_link_node.attribute("from").as_int(0), lane_link_node.attribute("to").as_int(0));
                 junction_connection.lane_links.insert(lane_link);
             }
         }
 
         const std::size_t num_conns = junction.id_to_connection.size();
-        CHECK(num_conns > 0, "Junction::connections == 0");
+        odr::check(num_conns > 0, "Junction #%s: 0 connections", junction_id.c_str());
         if (num_conns < 1)
             continue;
 
-        for (pugi::xml_node priority_node : junction_node.children("priority"))
+        for (const pugi::xml_node priority_node : junction_node.children("priority"))
         {
-            JunctionPriority junction_priority(priority_node.attribute("high").as_string(""), priority_node.attribute("low").as_string(""));
+            const JunctionPriority junction_priority(priority_node.attribute("high").as_string(""), priority_node.attribute("low").as_string(""));
             junction.priorities.insert(junction_priority);
         }
 
-        for (pugi::xml_node controller_node : junction_node.children("controller"))
+        for (const pugi::xml_node controller_node : junction_node.children("controller"))
         {
             const std::string junction_controller_id = controller_node.attribute("id").as_string("");
             junction.id_to_controller.insert({junction_controller_id,
@@ -118,26 +156,37 @@ OpenDriveMap::OpenDriveMap(const std::string& xodr_file,
         }
     }
 
-    for (pugi::xml_node road_node : odr_node.children("road"))
+    odr::check(odr_node.child("road"), "No roads found");
+    for (const pugi::xml_node road_node : odr_node.children("road"))
     {
         /* make road */
-        const std::string road_id = road_node.attribute("id").as_string("");
+        std::string road_id = road_node.attribute("id").as_string("");
+        odr::check_and_repair(
+            this->id_to_road.find(road_id) == this->id_to_road.end(),
+            [&]() { road_id = road_id + std::string("_dup"); },
+            "Road #%s already exists, adding _dup suffix to id",
+            road_id.c_str());
+
+        std::string rule_str = std::string(road_node.attribute("rule").as_string("RHT"));
+        std::transform(rule_str.begin(), rule_str.end(), rule_str.begin(), [](unsigned char c) { return std::tolower(c); });
+        const bool is_left_hand_traffic = (rule_str == "lht");
 
         Road& road = this->id_to_road
                          .insert({road_id,
                                   Road(road_id,
                                        road_node.attribute("length").as_double(0.0),
                                        road_node.attribute("junction").as_string(""),
-                                       road_node.attribute("name").as_string(""))})
+                                       road_node.attribute("name").as_string(""),
+                                       is_left_hand_traffic)})
                          .first->second;
-        road.xml_node = road_node;
 
-        CHECK_AND_REPAIR(road.length >= 0, "road::length < 0", road.length = 0);
+        odr::check_and_repair(
+            road.length >= 0, [&]() { road.length = 0; }, "Road #%s: length %f < 0, set length = 0", road_id.c_str(), road.length);
 
         /* parse road links */
-        for (bool is_predecessor : {true, false})
+        for (const bool is_predecessor : {true, false})
         {
-            pugi::xml_node road_link_node =
+            const pugi::xml_node road_link_node =
                 is_predecessor ? road_node.child("link").child("predecessor") : road_node.child("link").child("successor");
             if (road_link_node)
             {
@@ -145,89 +194,96 @@ OpenDriveMap::OpenDriveMap(const std::string& xodr_file,
                 link.id = road_link_node.attribute("elementId").as_string("");
 
                 std::string type_str = road_link_node.attribute("elementType").as_string("");
-                CHECK_AND_REPAIR(type_str == "road" || type_str == "junction",
-                                 "Road::Succ/Predecessor::Link::elementType invalid type",
-                                 type_str = "road"); // default to road
-                link.type = (type_str == "road") ? RoadLink::Type_Road : RoadLink::Type_Junction;
+                odr::check_and_repair(
+                    type_str == "road" || type_str == "junction",
+                    [&]() { type_str = "road"; },
+                    "Road #%s: unknown link::%s::elementType '%s', set to 'road'",
+                    road_id.c_str(),
+                    is_predecessor ? "predecessor" : "successor",
+                    type_str.c_str());
+                link.type = (type_str == "road") ? RoadLink::Type::Road : RoadLink::Type::Junction;
 
-                if (link.type == RoadLink::Type_Road)
+                if (link.type == RoadLink::Type::Road)
                 {
                     // junction connection has no contact point
                     std::string contact_point_str = road_link_node.attribute("contactPoint").as_string("");
-                    CHECK_AND_REPAIR(contact_point_str == "start" || contact_point_str == "end",
-                                     "Road::Succ/Predecessor::Link::contactPoint invalid type",
-                                     contact_point_str = "start"); // default to start
-                    link.contact_point = (contact_point_str == "start") ? RoadLink::ContactPoint_Start : RoadLink::ContactPoint_End;
+                    odr::check_and_repair(
+                        contact_point_str == "start" || contact_point_str == "end",
+                        [&]() { contact_point_str = "start"; },
+                        "Road #%s: unknown link::%s::contactPoint '%s', set to 'start'",
+                        road_id.c_str(),
+                        is_predecessor ? "predecessor" : "successor",
+                        contact_point_str.c_str());
+                    link.contact_point = (contact_point_str == "start") ? RoadLink::ContactPoint::Start : RoadLink::ContactPoint::End;
                 }
-
-                link.xml_node = road_link_node;
             }
         }
 
         /* parse road neighbors */
-        for (pugi::xml_node road_neighbor_node : road_node.child("link").children("neighbor"))
+        for (const pugi::xml_node road_neighbor_node : road_node.child("link").children("neighbor"))
         {
             const std::string road_neighbor_id = road_neighbor_node.attribute("elementId").as_string("");
             const std::string road_neighbor_side = road_neighbor_node.attribute("side").as_string("");
             const std::string road_neighbor_direction = road_neighbor_node.attribute("direction").as_string("");
             RoadNeighbor      road_neighbor(road_neighbor_id, road_neighbor_side, road_neighbor_direction);
-            road_neighbor.xml_node = road_neighbor_node;
             road.neighbors.push_back(road_neighbor);
         }
 
         /* parse road type and speed */
-        for (pugi::xml_node road_type_node : road_node.children("type"))
+        for (const pugi::xml_node road_type_node : road_node.children("type"))
         {
-            double      s = road_type_node.attribute("s").as_double(0.0);
-            std::string type = road_type_node.attribute("type").as_string("");
+            double            s = road_type_node.attribute("s").as_double(0.0);
+            const std::string type = road_type_node.attribute("type").as_string("");
 
-            CHECK_AND_REPAIR(s >= 0, "road::type::s < 0", s = 0);
+            odr::check_and_repair(
+                s >= 0, [&]() { s = 0; }, "Road #%s: type record '%s' s %f < 0, set s=0", road_id.c_str(), type.c_str(), s);
 
             road.s_to_type[s] = type;
-            if (pugi::xml_node node = road_type_node.child("speed"))
+            if (const pugi::xml_node node = road_type_node.child("speed"))
             {
                 const std::string speed_record_max = node.attribute("max").as_string("");
                 const std::string speed_record_unit = node.attribute("unit").as_string("");
                 SpeedRecord       speed_record(speed_record_max, speed_record_unit);
-                speed_record.xml_node = node;
                 road.s_to_speed.insert({s, speed_record});
             }
         }
 
         /* make ref_line - parse road geometries */
-        for (pugi::xml_node geometry_hdr_node : road_node.child("planView").children("geometry"))
+        for (const pugi::xml_node geometry_hdr_node : road_node.child("planView").children("geometry"))
         {
-            double s0 = geometry_hdr_node.attribute("s").as_double(0.0);
-            double x0 = geometry_hdr_node.attribute("x").as_double(0.0) - this->x_offs;
-            double y0 = geometry_hdr_node.attribute("y").as_double(0.0) - this->y_offs;
-            double hdg0 = geometry_hdr_node.attribute("hdg").as_double(0.0);
-            double length = geometry_hdr_node.attribute("length").as_double(0.0);
+            double       s0 = geometry_hdr_node.attribute("s").as_double(0.0);
+            const double x0 = geometry_hdr_node.attribute("x").as_double(0.0) - this->x_offs;
+            const double y0 = geometry_hdr_node.attribute("y").as_double(0.0) - this->y_offs;
+            const double hdg0 = geometry_hdr_node.attribute("hdg").as_double(0.0);
+            double       length = geometry_hdr_node.attribute("length").as_double(0.0);
 
-            CHECK_AND_REPAIR(s0 >= 0, "road::planView::geometry::s < 0", s0 = 0);
-            CHECK_AND_REPAIR(length >= 0, "road::planView::geometry::length < 0", length = 0);
+            odr::check_and_repair(
+                s0 >= 0, [&]() { s0 = 0; }, "Road #%s: planView::geometry::s %f < 0, set s=0", road_id.c_str(), s0);
+            odr::check_and_repair(
+                length >= 0, [&]() { length = 0; }, "Road #%s: planView::geometry::length %f < 0, set length=0", road_id.c_str(), length);
 
-            pugi::xml_node geometry_node = geometry_hdr_node.first_child();
-            std::string    geometry_type = geometry_node.name();
+            const pugi::xml_node geometry_node = geometry_hdr_node.first_child();
+            const std::string    geometry_type = geometry_node.name();
             if (geometry_type == "line")
             {
                 road.ref_line.s0_to_geometry[s0] = std::make_unique<Line>(s0, x0, y0, hdg0, length);
             }
             else if (geometry_type == "spiral")
             {
-                double curv_start = geometry_node.attribute("curvStart").as_double(0.0);
-                double curv_end = geometry_node.attribute("curvEnd").as_double(0.0);
+                const double curv_start = geometry_node.attribute("curvStart").as_double(0.0);
+                const double curv_end = geometry_node.attribute("curvEnd").as_double(0.0);
                 if (!fix_spiral_edge_cases)
                 {
                     road.ref_line.s0_to_geometry[s0] = std::make_unique<Spiral>(s0, x0, y0, hdg0, length, curv_start, curv_end);
                 }
                 else
                 {
-                    if (abs(curv_start) < 1e-6 && abs(curv_end) < 1e-6)
+                    if (std::abs(curv_start) < 1e-6 && std::abs(curv_end) < 1e-6)
                     {
                         // In effect a line
                         road.ref_line.s0_to_geometry[s0] = std::make_unique<Line>(s0, x0, y0, hdg0, length);
                     }
-                    else if (abs(curv_end - curv_start) < 1e-6)
+                    else if (std::abs(curv_end - curv_start) < 1e-6)
                     {
                         // In effect an arc
                         road.ref_line.s0_to_geometry[s0] = std::make_unique<Arc>(s0, x0, y0, hdg0, length, curv_start);
@@ -241,19 +297,19 @@ OpenDriveMap::OpenDriveMap(const std::string& xodr_file,
             }
             else if (geometry_type == "arc")
             {
-                double curvature = geometry_node.attribute("curvature").as_double(0.0);
+                const double curvature = geometry_node.attribute("curvature").as_double(0.0);
                 road.ref_line.s0_to_geometry[s0] = std::make_unique<Arc>(s0, x0, y0, hdg0, length, curvature);
             }
             else if (geometry_type == "paramPoly3")
             {
-                double aU = geometry_node.attribute("aU").as_double(0.0);
-                double bU = geometry_node.attribute("bU").as_double(0.0);
-                double cU = geometry_node.attribute("cU").as_double(0.0);
-                double dU = geometry_node.attribute("dU").as_double(0.0);
-                double aV = geometry_node.attribute("aV").as_double(0.0);
-                double bV = geometry_node.attribute("bV").as_double(0.0);
-                double cV = geometry_node.attribute("cV").as_double(0.0);
-                double dV = geometry_node.attribute("dV").as_double(0.0);
+                const double aU = geometry_node.attribute("aU").as_double(0.0);
+                const double bU = geometry_node.attribute("bU").as_double(0.0);
+                const double cU = geometry_node.attribute("cU").as_double(0.0);
+                const double dU = geometry_node.attribute("dU").as_double(0.0);
+                const double aV = geometry_node.attribute("aV").as_double(0.0);
+                const double bV = geometry_node.attribute("bV").as_double(0.0);
+                const double cV = geometry_node.attribute("cV").as_double(0.0);
+                const double dV = geometry_node.attribute("dV").as_double(0.0);
 
                 bool pRange_normalized = true;
                 if (geometry_node.attribute("pRange") || geometry_hdr_node.attribute("pRange"))
@@ -269,11 +325,9 @@ OpenDriveMap::OpenDriveMap(const std::string& xodr_file,
             }
             else
             {
-                printf("Could not parse %s\n", geometry_type.c_str());
+                log::error("Could not parse %s", geometry_type.c_str());
                 continue;
             }
-
-            road.ref_line.s0_to_geometry.at(s0)->xml_node = geometry_node;
         }
 
         std::map<std::string /*x path query*/, CubicSpline&> cubic_spline_fields{{".//elevationProfile//elevation", road.ref_line.elevation_profile},
@@ -291,13 +345,14 @@ OpenDriveMap::OpenDriveMap(const std::string& xodr_file,
             pugi::xpath_node_set nodes = road_node.select_nodes(entry.first.c_str());
             for (pugi::xpath_node node : nodes)
             {
-                double s0 = node.node().attribute("s").as_double(0.0);
-                double a = node.node().attribute("a").as_double(0.0);
-                double b = node.node().attribute("b").as_double(0.0);
-                double c = node.node().attribute("c").as_double(0.0);
-                double d = node.node().attribute("d").as_double(0.0);
+                double       s0 = node.node().attribute("s").as_double(0.0);
+                const double a = node.node().attribute("a").as_double(0.0);
+                const double b = node.node().attribute("b").as_double(0.0);
+                const double c = node.node().attribute("c").as_double(0.0);
+                const double d = node.node().attribute("d").as_double(0.0);
 
-                CHECK_AND_REPAIR(s0 >= 0, (entry.first + "::s < 0").c_str(), s0 = 0);
+                odr::check_and_repair(
+                    s0 >= 0, [&]() { s0 = 0; }, "Road #%s: %s s %f < 0, set s=0", road_id.c_str(), entry.first.c_str(), s0);
 
                 entry.second.s0_to_poly[s0] = Poly3(s0, a, b, c, d);
             }
@@ -308,45 +363,50 @@ OpenDriveMap::OpenDriveMap(const std::string& xodr_file,
         {
             for (pugi::xml_node crossfall_node : road_node.child("lateralProfile").children("crossfall"))
             {
-                double s0 = crossfall_node.attribute("s").as_double(0.0);
-                double a = crossfall_node.attribute("a").as_double(0.0);
-                double b = crossfall_node.attribute("b").as_double(0.0);
-                double c = crossfall_node.attribute("c").as_double(0.0);
-                double d = crossfall_node.attribute("d").as_double(0.0);
+                double       s0 = crossfall_node.attribute("s").as_double(0.0);
+                const double a = crossfall_node.attribute("a").as_double(0.0);
+                const double b = crossfall_node.attribute("b").as_double(0.0);
+                const double c = crossfall_node.attribute("c").as_double(0.0);
+                const double d = crossfall_node.attribute("d").as_double(0.0);
 
-                CHECK_AND_REPAIR(s0 >= 0, "road::lateralProfile::crossfall::s < 0", s0 = 0);
+                odr::check_and_repair(
+                    s0 >= 0, [&]() { s0 = 0; }, "Road #%s: lateralProfile::crossfall::s %f < 0, set s=0", road_id.c_str(), s0);
 
                 Poly3 crossfall_poly(s0, a, b, c, d);
                 road.crossfall.s0_to_poly[s0] = crossfall_poly;
-                if (pugi::xml_attribute side = crossfall_node.attribute("side"))
+                if (const pugi::xml_attribute side = crossfall_node.attribute("side"))
                 {
                     std::string side_str = side.as_string("");
                     std::transform(side_str.begin(), side_str.end(), side_str.begin(), [](unsigned char c) { return std::tolower(c); });
                     if (side_str == "left")
-                        road.crossfall.sides[s0] = Crossfall::Side_Left;
+                        road.crossfall.sides[s0] = Crossfall::Side::Left;
                     else if (side_str == "right")
-                        road.crossfall.sides[s0] = Crossfall::Side_Right;
+                        road.crossfall.sides[s0] = Crossfall::Side::Right;
                     else
-                        road.crossfall.sides[s0] = Crossfall::Side_Both;
+                        road.crossfall.sides[s0] = Crossfall::Side::Both;
                 }
             }
 
             /* check for lateralProfile shape - not implemented yet */
-            for (auto road_shape_node : road_node.child("lateralProfile").children("shape"))
-                printf("Lateral Profile Shape not supported\n");
+            if (road_node.child("lateralProfile").child("shape"))
+            {
+                log::error("Lateral Profile Shape not supported");
+            }
         }
 
         /* parse road lane sections and lanes */
-        for (pugi::xml_node lanesection_node : road_node.child("lanes").children("laneSection"))
+        for (const pugi::xml_node lanesection_node : road_node.child("lanes").children("laneSection"))
         {
             const double s0 = lanesection_node.attribute("s").as_double(0.0);
             LaneSection& lanesection = road.s_to_lanesection.insert({s0, LaneSection(road_id, s0)}).first->second;
-            lanesection.xml_node = lanesection_node;
 
-            for (pugi::xpath_node lane_xpath_node : lanesection_node.select_nodes(".//lane"))
+            for (const pugi::xpath_node lane_xpath_node : lanesection_node.select_nodes(".//lane"))
             {
-                pugi::xml_node lane_node = lane_xpath_node.node();
-                const int      lane_id = lane_node.attribute("id").as_int(0);
+                const pugi::xml_node lane_node = lane_xpath_node.node();
+                const int            lane_id = lane_node.attribute("id").as_int(0);
+
+                odr::check(
+                    !lane_node.child("border"), "Road #%s LaneSection %f Lane #%d: border definitions not supported", road_id.c_str(), s0, lane_id);
 
                 Lane& lane =
                     lanesection.id_to_lane
@@ -354,38 +414,63 @@ OpenDriveMap::OpenDriveMap(const std::string& xodr_file,
                                  Lane(road_id, s0, lane_id, lane_node.attribute("level").as_bool(false), lane_node.attribute("type").as_string(""))})
                         .first->second;
 
-                if (pugi::xml_node node = lane_node.child("link").child("predecessor"))
-                    lane.predecessor = node.attribute("id").as_int(0);
-                if (pugi::xml_node node = lane_node.child("link").child("successor"))
-                    lane.successor = node.attribute("id").as_int(0);
-                lane.xml_node = lane_node;
+                if (const pugi::xml_attribute id_attr = lane_node.child("link").child("predecessor").attribute("id"))
+                    lane.predecessor = id_attr.as_int();
+                if (const pugi::xml_attribute id_attr = lane_node.child("link").child("successor").attribute("id"))
+                    lane.successor = id_attr.as_int();
 
-                for (pugi::xml_node lane_width_node : lane_node.children("width"))
+                for (const pugi::xml_node lane_width_node : lane_node.children("width"))
                 {
-                    double s_offset = lane_width_node.attribute("sOffset").as_double(0.0);
-                    double a = lane_width_node.attribute("a").as_double(0.0);
-                    double b = lane_width_node.attribute("b").as_double(0.0);
-                    double c = lane_width_node.attribute("c").as_double(0.0);
-                    double d = lane_width_node.attribute("d").as_double(0.0);
+                    double       s_offset = lane_width_node.attribute("sOffset").as_double(0.0);
+                    const double a = lane_width_node.attribute("a").as_double(0.0);
+                    const double b = lane_width_node.attribute("b").as_double(0.0);
+                    const double c = lane_width_node.attribute("c").as_double(0.0);
+                    const double d = lane_width_node.attribute("d").as_double(0.0);
 
-                    CHECK_AND_REPAIR(s_offset >= 0, "lane::width::sOffset < 0", s_offset = 0);
-                    lane.lane_width.s0_to_poly[s0 + s_offset] = Poly3(s0 + s_offset, a, b, c, d);
+                    odr::check_and_repair(
+                        s_offset >= 0,
+                        [&]() { s_offset = 0; },
+                        "Road #%s LaneSection %f Lane #%d: width::sOffset %f < 0, set sOffset=0",
+                        road_id.c_str(),
+                        s0,
+                        lane_id,
+                        s_offset);
+                    Poly3 width_poly3(s0 + s_offset, a, b, c, d);
+
+                    // OpenDRIVE Format Specification, Rev. 1.4, 3.3.1 General:
+                    // "The reference line itself is defined as lane zero and must not have a width entry (i.e. its width must always be 0.0)."
+                    if (lane_id == 0)
+                        odr::check_and_repair(
+                            width_poly3.is_zero(),
+                            [&]() { width_poly3.set_zero(); },
+                            "Road #%s LaneSection %f Lane #0: width must be 0, set to 0",
+                            road_id.c_str(),
+                            s0);
+
+                    lane.lane_width.s0_to_poly[s0 + s_offset] = width_poly3;
                 }
 
                 if (with_lane_height)
                 {
-                    for (pugi::xml_node lane_height_node : lane_node.children("height"))
+                    for (const pugi::xml_node lane_height_node : lane_node.children("height"))
                     {
-                        double s_offset = lane_height_node.attribute("sOffset").as_double(0.0);
-                        double inner = lane_height_node.attribute("inner").as_double(0.0);
-                        double outer = lane_height_node.attribute("outer").as_double(0.0);
+                        double       s_offset = lane_height_node.attribute("sOffset").as_double(0.0);
+                        const double inner = lane_height_node.attribute("inner").as_double(0.0);
+                        const double outer = lane_height_node.attribute("outer").as_double(0.0);
 
-                        CHECK_AND_REPAIR(s_offset >= 0, "lane::height::sOffset < 0", s_offset = 0);
+                        odr::check_and_repair(
+                            s_offset >= 0,
+                            [&]() { s_offset = 0; },
+                            "Road #%s LaneSection %f Lane #%d: height::sOffset %f < 0, set sOffset=0",
+                            road_id.c_str(),
+                            s0,
+                            lane_id,
+                            s_offset);
                         lane.s_to_height_offset.insert({s0 + s_offset, HeightOffset(inner, outer)});
                     }
                 }
 
-                for (pugi::xml_node roadmark_node : lane_node.children("roadMark"))
+                for (const pugi::xml_node roadmark_node : lane_node.children("roadMark"))
                 {
                     RoadMarkGroup roadmark_group(road_id,
                                                  s0,
@@ -398,17 +483,23 @@ OpenDriveMap::OpenDriveMap(const std::string& xodr_file,
                                                  roadmark_node.attribute("color").as_string("standard"),
                                                  roadmark_node.attribute("material").as_string("standard"),
                                                  roadmark_node.attribute("laneChange").as_string("both"));
-                    roadmark_group.xml_node = roadmark_node;
 
-                    CHECK_AND_REPAIR(roadmark_group.s_offset >= 0, "lane::roadMark::sOffset < 0", roadmark_group.s_offset = 0);
+                    odr::check_and_repair(
+                        roadmark_group.s_offset >= 0,
+                        [&]() { roadmark_group.s_offset = 0; },
+                        "Road #%s LaneSection %f Lane #%d: roadMark::sOffset %f < 0, set sOffset=0",
+                        road_id.c_str(),
+                        s0,
+                        lane_id,
+                        roadmark_group.s_offset);
                     const double roadmark_group_s0 = s0 + roadmark_group.s_offset;
 
-                    if (pugi::xml_node roadmark_type_node = roadmark_node.child("type"))
+                    if (const pugi::xml_node roadmark_type_node = roadmark_node.child("type"))
                     {
                         const std::string name = roadmark_type_node.attribute("name").as_string("");
                         const double      line_width_1 = roadmark_type_node.attribute("width").as_double(-1);
 
-                        for (pugi::xml_node roadmarks_line_node : roadmark_type_node.children("line"))
+                        for (const pugi::xml_node roadmarks_line_node : roadmark_type_node.children("line"))
                         {
                             const double line_width_0 = roadmarks_line_node.attribute("width").as_double(-1);
                             const double roadmark_width = line_width_0 < 0 ? line_width_1 : line_width_0;
@@ -424,11 +515,22 @@ OpenDriveMap::OpenDriveMap(const std::string& xodr_file,
                                                          roadmarks_line_node.attribute("sOffset").as_double(0),
                                                          name,
                                                          roadmarks_line_node.attribute("rule").as_string("none"));
-                            roadmarks_line.xml_node = roadmarks_line_node;
 
-                            CHECK_AND_REPAIR(roadmarks_line.length >= 0, "roadMark::type::line::length < 0", roadmarks_line.length = 0);
-                            CHECK_AND_REPAIR(roadmarks_line.space >= 0, "roadMark::type::line::space < 0", roadmarks_line.space = 0);
-                            CHECK_AND_REPAIR(roadmarks_line.s_offset >= 0, "roadMark::type::line::sOffset < 0", roadmarks_line.s_offset = 0);
+                            for (auto [val_name, val_ptr] : {std::pair{"length", &(roadmarks_line.length)},
+                                                             std::pair{"space", &(roadmarks_line.space)},
+                                                             std::pair{"s_offset", &(roadmarks_line.s_offset)}})
+                            {
+                                odr::check_and_repair((*val_ptr) >= 0,
+                                                      [p = val_ptr]() { *p = 0; },
+                                                      "Road #%s LaneSection %f Lane #%d RoadMark %f: type::line::%s %f < 0, set %s=0",
+                                                      road_id.c_str(),
+                                                      s0,
+                                                      lane_id,
+                                                      roadmark_group_s0,
+                                                      val_name,
+                                                      *val_ptr,
+                                                      val_name);
+                            }
 
                             roadmark_group.roadmark_lines.emplace(std::move(roadmarks_line));
                         }
@@ -439,43 +541,36 @@ OpenDriveMap::OpenDriveMap(const std::string& xodr_file,
             }
 
             /* derive lane borders from lane widths */
-            auto id_lane_iter0 = lanesection.id_to_lane.find(0);
+            const auto id_lane_iter0 = lanesection.id_to_lane.find(0);
             if (id_lane_iter0 == lanesection.id_to_lane.end())
                 throw std::runtime_error("lane section does not have lane #0");
 
-            /* iterate from id #0 towards +inf */
-            auto id_lane_iter1 = std::next(id_lane_iter0);
+            /* iterate from id #1 towards +inf */
+            const auto id_lane_iter1 = std::next(id_lane_iter0);
             for (auto iter = id_lane_iter1; iter != lanesection.id_to_lane.end(); iter++)
             {
-                if (iter == id_lane_iter0)
-                {
+                if (iter == id_lane_iter1)
                     iter->second.outer_border = iter->second.lane_width;
-                }
                 else
-                {
-                    iter->second.inner_border = std::prev(iter)->second.outer_border;
                     iter->second.outer_border = std::prev(iter)->second.outer_border.add(iter->second.lane_width);
-                }
             }
 
-            /* iterate from id #0 towards -inf */
-            std::map<int, Lane>::reverse_iterator r_id_lane_iter_1(id_lane_iter0);
-            for (auto r_iter = r_id_lane_iter_1; r_iter != lanesection.id_to_lane.rend(); r_iter++)
+            /* iterate from id #-1 towards -inf */
+            // "For a reverse iterator r constructed from an iterator i, the relationship &*r == &*(i - 1) is always true"
+            // The reverse iterator points to the element that is one before the element referred by the id_lane_iter0!
+            const std::map<int, Lane>::reverse_iterator r_id_lane_iter1(id_lane_iter0);
+            for (auto r_iter = r_id_lane_iter1; r_iter != lanesection.id_to_lane.rend(); r_iter++)
             {
-                if (r_iter == r_id_lane_iter_1)
-                {
+                if (r_iter == r_id_lane_iter1)
                     r_iter->second.outer_border = r_iter->second.lane_width.negate();
-                }
                 else
-                {
-                    r_iter->second.inner_border = std::prev(r_iter)->second.outer_border;
                     r_iter->second.outer_border = std::prev(r_iter)->second.outer_border.add(r_iter->second.lane_width.negate());
-                }
             }
 
+            // OpenDRIVE® Format Specification, Rev. 1.4, 3.3.2 Lane Offset:
+            // "... lane 0 may be offset using a cubic polynom"
             for (auto& id_lane : lanesection.id_to_lane)
             {
-                id_lane.second.inner_border = id_lane.second.inner_border.add(road.lane_offset);
                 id_lane.second.outer_border = id_lane.second.outer_border.add(road.lane_offset);
             }
         }
@@ -484,14 +579,17 @@ OpenDriveMap::OpenDriveMap(const std::string& xodr_file,
         if (with_road_objects)
         {
             const RoadObjectCorner::Type default_local_outline_type =
-                abs_z_for_for_local_road_obj_outline ? RoadObjectCorner::Type_Local_AbsZ : RoadObjectCorner::Type_Local_RelZ;
+                abs_z_for_for_local_road_obj_outline ? RoadObjectCorner::Type::Local_AbsZ : RoadObjectCorner::Type::Local_RelZ;
 
             for (pugi::xml_node object_node : road_node.child("objects").children("object"))
             {
                 std::string road_object_id = object_node.attribute("id").as_string("");
-                CHECK_AND_REPAIR(road.id_to_object.find(road_object_id) == road.id_to_object.end(),
-                                 (std::string("object::id already exists - ") + road_object_id).c_str(),
-                                 road_object_id = road_object_id + std::string("_dup"));
+                odr::check_and_repair(
+                    road.id_to_object.find(road_object_id) == road.id_to_object.end(),
+                    [&]() { road_object_id = road_object_id + std::string("_dup"); },
+                    "Road #%s Object #%s already exists, adding _dup suffix to id",
+                    road_id.c_str(),
+                    road_object_id.c_str());
 
                 const bool  is_dynamic_object = std::string(object_node.attribute("dynamic").as_string("no")) == "yes" ? true : false;
                 RoadObject& road_object = road.id_to_object
@@ -515,13 +613,21 @@ OpenDriveMap::OpenDriveMap(const std::string& xodr_file,
                                                                   object_node.attribute("subtype").as_string(""),
                                                                   is_dynamic_object)})
                                               .first->second;
-                road_object.xml_node = object_node;
 
-                CHECK_AND_REPAIR(road_object.s0 >= 0, "object::s < 0", road_object.s0 = 0);
-                CHECK_AND_REPAIR(road_object.valid_length >= 0, "object::validLength < 0", road_object.valid_length = 0);
-                CHECK_AND_REPAIR(road_object.length >= 0, "object::length < 0", road_object.length = 0);
-                CHECK_AND_REPAIR(road_object.width >= 0, "object::width < 0", road_object.width = 0);
-                CHECK_AND_REPAIR(road_object.radius >= 0, "object::radius < 0", road_object.radius = 0);
+                for (auto [val_name, val_ptr] : {std::pair{"s0", &(road_object.s0)},
+                                                 std::pair{"valid_length", &(road_object.valid_length)},
+                                                 std::pair{"length", &(road_object.length)},
+                                                 std::pair{"width", &(road_object.width)},
+                                                 std::pair{"radius", &(road_object.radius)}})
+                {
+                    odr::check_and_repair((*val_ptr) >= 0,
+                                          [p = val_ptr]() { *p = 0; },
+                                          "Road #%s: object::%s %f < 0, set %s=0",
+                                          road_id.c_str(),
+                                          val_name,
+                                          *val_ptr,
+                                          val_name);
+                }
 
                 for (pugi::xml_node repeat_node : object_node.children("repeat"))
                 {
@@ -536,34 +642,48 @@ OpenDriveMap::OpenDriveMap(const std::string& xodr_file,
                                                         repeat_node.attribute("heightEnd").as_double(NAN),
                                                         repeat_node.attribute("zOffsetStart").as_double(NAN),
                                                         repeat_node.attribute("zOffsetEnd").as_double(NAN));
-                    road_object_repeat.xml_node = repeat_node;
 
-                    CHECK_AND_REPAIR(
-                        std::isnan(road_object_repeat.s0) || road_object_repeat.s0 >= 0, "object::repeat::s < 0", road_object_repeat.s0 = 0);
-                    CHECK_AND_REPAIR(std::isnan(road_object_repeat.width_start) || road_object_repeat.width_start >= 0,
-                                     "object::repeat::widthStart < 0",
-                                     road_object_repeat.width_start = 0);
-                    CHECK_AND_REPAIR(std::isnan(road_object_repeat.width_end) || road_object_repeat.width_end >= 0,
-                                     "object::repeat::widthStart < 0",
-                                     road_object_repeat.width_end = 0);
-                    CHECK_AND_REPAIR(road_object_repeat.length >= 0, "object::repeat::length < 0", road_object_repeat.length = 0);
-                    CHECK_AND_REPAIR(road_object_repeat.distance >= 0, "object::repeat::distance < 0", road_object_repeat.distance = 0);
+                    for (auto [val_name, val_ptr] : {std::pair{"s0", &(road_object_repeat.s0)},
+                                                     std::pair{"width_start", &(road_object_repeat.width_start)},
+                                                     std::pair{"width_end", &(road_object_repeat.width_end)}})
+                    {
+                        odr::check_and_repair(
+                            std::isnan((*val_ptr)) || (*val_ptr) >= 0,
+                            [p = val_ptr]() { *p = 0; },
+                            "Road #%s Object #%s: repeat::%s %f < 0, set %s=0",
+                            road_id.c_str(),
+                            road_object_id.c_str(),
+                            val_name,
+                            *val_ptr,
+                            val_name);
+                    }
+                    for (auto [val_name, val_ptr] :
+                         {std::pair{"length", &(road_object_repeat.length)}, std::pair{"distance", &(road_object_repeat.distance)}})
+                    {
+                        odr::check_and_repair((*val_ptr) >= 0,
+                                              [p = val_ptr]() { *p = 0; },
+                                              "Road #%s Object #%s: repeat::%s %f < 0, set %s=0",
+                                              road_id.c_str(),
+                                              road_object_id.c_str(),
+                                              val_name,
+                                              *val_ptr,
+                                              val_name);
+                    }
 
                     road_object.repeats.push_back(road_object_repeat);
                 }
 
                 /* since v1.45 multiple <outline> are allowed and parent tag is <outlines>, not <object>; this supports v1.4 and v1.45+ */
-                pugi::xml_node outlines_parent_node = object_node.child("outlines") ? object_node.child("outlines") : object_node;
-                for (pugi::xml_node outline_node : outlines_parent_node.children("outline"))
+                const pugi::xml_node outlines_parent_node = object_node.child("outlines") ? object_node.child("outlines") : object_node;
+                for (const pugi::xml_node outline_node : outlines_parent_node.children("outline"))
                 {
                     RoadObjectOutline road_object_outline(outline_node.attribute("id").as_int(-1),
                                                           outline_node.attribute("fillType").as_string(""),
                                                           outline_node.attribute("laneType").as_string(""),
                                                           outline_node.attribute("outer").as_bool(true),
                                                           outline_node.attribute("closed").as_bool(true));
-                    road_object_outline.xml_node = outline_node;
 
-                    for (pugi::xml_node corner_local_node : outline_node.children("cornerLocal"))
+                    for (const pugi::xml_node corner_local_node : outline_node.children("cornerLocal"))
                     {
                         const Vec3D pt_local{corner_local_node.attribute("u").as_double(0),
                                              corner_local_node.attribute("v").as_double(0),
@@ -573,11 +693,10 @@ OpenDriveMap::OpenDriveMap(const std::string& xodr_file,
                                                                   pt_local,
                                                                   corner_local_node.attribute("height").as_double(0),
                                                                   default_local_outline_type);
-                        road_object_corner_local.xml_node = corner_local_node;
                         road_object_outline.outline.push_back(road_object_corner_local);
                     }
 
-                    for (pugi::xml_node corner_road_node : outline_node.children("cornerRoad"))
+                    for (const pugi::xml_node corner_road_node : outline_node.children("cornerRoad"))
                     {
                         const Vec3D pt_road{corner_road_node.attribute("s").as_double(0),
                                             corner_road_node.attribute("t").as_double(0),
@@ -586,21 +705,90 @@ OpenDriveMap::OpenDriveMap(const std::string& xodr_file,
                         RoadObjectCorner road_object_corner_road(corner_road_node.attribute("id").as_int(-1),
                                                                  pt_road,
                                                                  corner_road_node.attribute("height").as_double(0),
-                                                                 RoadObjectCorner::Type_Road);
-                        road_object_corner_road.xml_node = corner_road_node;
+                                                                 RoadObjectCorner::Type::Road);
                         road_object_outline.outline.push_back(road_object_corner_road);
                     }
 
                     road_object.outlines.push_back(road_object_outline);
                 }
+
+                road_object.lane_validities = extract_lane_validity_records(object_node);
+            }
+        }
+        /* parse signals */
+        if (with_road_signals)
+        {
+            for (const pugi::xml_node signal_node : road_node.child("signals").children("signal"))
+            {
+                std::string road_signal_id = signal_node.attribute("id").as_string("");
+                odr::check_and_repair(
+                    road.id_to_signal.find(road_signal_id) == road.id_to_signal.end(),
+                    [&]() { road_signal_id = road_signal_id + std::string("_dup"); },
+                    "Road #%s Signal #%s already exists, adding _dup suffix to id",
+                    road_id.c_str(),
+                    road_signal_id.c_str());
+
+                RoadSignal& road_signal = road.id_to_signal
+                                              .insert({road_signal_id,
+                                                       RoadSignal(road_id,
+                                                                  road_signal_id,
+                                                                  signal_node.attribute("name").as_string(""),
+                                                                  signal_node.attribute("s").as_double(0),
+                                                                  signal_node.attribute("t").as_double(0),
+                                                                  signal_node.attribute("dynamic").as_bool(),
+                                                                  signal_node.attribute("zOffset").as_double(0),
+                                                                  signal_node.attribute("value").as_double(0),
+                                                                  signal_node.attribute("height").as_double(0),
+                                                                  signal_node.attribute("width").as_double(0),
+                                                                  signal_node.attribute("hOffset").as_double(0),
+                                                                  signal_node.attribute("pitch").as_double(0),
+                                                                  signal_node.attribute("roll").as_double(0),
+                                                                  signal_node.attribute("orientation").as_string("none"),
+                                                                  signal_node.attribute("country").as_string(""),
+                                                                  signal_node.attribute("type").as_string("none"),
+                                                                  signal_node.attribute("subtype").as_string("none"),
+                                                                  signal_node.attribute("unit").as_string(""),
+                                                                  signal_node.attribute("text").as_string("none"))})
+                                              .first->second;
+
+                for (auto [val_name, val_ptr] :
+                     {std::pair{"s", &(road_signal.s0)}, std::pair{"height", &(road_signal.height)}, std::pair{"width", &(road_signal.width)}})
+                {
+                    odr::check_and_repair((*val_ptr) >= 0,
+                                          [p = val_ptr]() { *p = 0; },
+                                          "Road #%s Signal #%s: signal::%s %f < 0, set %s=0",
+                                          road_id.c_str(),
+                                          road_signal_id.c_str(),
+                                          val_name,
+                                          *val_ptr,
+                                          val_name);
+                }
+
+                road_signal.lane_validities = extract_lane_validity_records(signal_node);
             }
         }
     }
 }
 
-std::vector<Road> OpenDriveMap::get_roads() const { return get_map_values(this->id_to_road); }
+Road OpenDriveMap::get_road(const std::string& id) const
+{
+    return this->id_to_road.at(id);
+}
 
-std::vector<Junction> OpenDriveMap::get_junctions() const { return get_map_values(this->id_to_junction); }
+Junction OpenDriveMap::get_junction(const std::string& id) const
+{
+    return this->id_to_junction.at(id);
+}
+
+std::vector<Road> OpenDriveMap::get_roads() const
+{
+    return get_map_values(this->id_to_road);
+}
+
+std::vector<Junction> OpenDriveMap::get_junctions() const
+{
+    return get_map_values(this->id_to_junction);
+}
 
 RoadNetworkMesh OpenDriveMap::get_road_network_mesh(const double eps) const
 {
@@ -608,6 +796,7 @@ RoadNetworkMesh OpenDriveMap::get_road_network_mesh(const double eps) const
     LanesMesh&       lanes_mesh = out_mesh.lanes_mesh;
     RoadmarksMesh&   roadmarks_mesh = out_mesh.roadmarks_mesh;
     RoadObjectsMesh& road_objects_mesh = out_mesh.road_objects_mesh;
+    RoadSignalsMesh& road_signals_mesh = out_mesh.road_signals_mesh;
 
     for (const auto& id_road : this->id_to_road)
     {
@@ -647,6 +836,14 @@ RoadNetworkMesh OpenDriveMap::get_road_network_mesh(const double eps) const
             road_objects_mesh.road_object_start_indices[road_objs_idx_offset] = road_object.id;
             road_objects_mesh.add_mesh(road.get_road_object_mesh(road_object, eps));
         }
+
+        for (const auto& id_signal : road.id_to_signal)
+        {
+            const RoadSignal& road_signal = id_signal.second;
+            const std::size_t signals_idx_offset = road_signals_mesh.vertices.size();
+            road_signals_mesh.road_signal_start_indices[signals_idx_offset] = road_signal.id;
+            road_signals_mesh.add_mesh(road.get_road_signal_mesh(road_signal));
+        }
     }
 
     return out_mesh;
@@ -656,116 +853,149 @@ RoutingGraph OpenDriveMap::get_routing_graph() const
 {
     RoutingGraph routing_graph;
 
-    /* find lane successors/predecessors */
-    for (const bool find_successor : {true, false})
+    // Lambda to find adjacent lanesection
+    auto get_adjacent_lanesection =
+        [&](const Road& current_road, const LaneSection& current_lanesection, bool predecessors) -> std::optional<LaneSection>
     {
-        for (const auto& id_road : this->id_to_road)
+        std::optional<LaneSection> lanesection;
+        auto                       it = current_road.s_to_lanesection.find(current_lanesection.s0);
+
+        if (predecessors)
         {
-            const Road&     road = id_road.second;
-            const RoadLink& road_link = find_successor ? road.successor : road.predecessor;
-            if (road_link.type != RoadLink::Type_Road || road_link.contact_point == RoadLink::ContactPoint_None)
-                continue;
+            if (it != current_road.s_to_lanesection.begin())
+                lanesection = std::prev(it)->second; // Safe to decrement and return previous section
+        }
+        else
+        {
+            auto next_it = std::next(it);
+            if (next_it != current_road.s_to_lanesection.end())
+                lanesection = next_it->second; // Return next section
+        }
 
-            auto next_road_iter = this->id_to_road.find(road_link.id);
-            if (next_road_iter == this->id_to_road.end())
-                continue;
-            const Road&        next_road = next_road_iter->second;
-            const LaneSection& next_road_contact_lanesec = (road_link.contact_point == RoadLink::ContactPoint_Start)
-                                                               ? next_road.s_to_lanesection.begin()->second
-                                                               : next_road.s_to_lanesection.rbegin()->second;
-
-            for (auto s_lanesec_iter = road.s_to_lanesection.begin(); s_lanesec_iter != road.s_to_lanesection.end(); s_lanesec_iter++)
+        if (!lanesection)
+        {
+            const RoadLink& road_link = predecessors ? current_road.predecessor : current_road.successor;
+            if (road_link.type == RoadLink::Type::Road && road_link.contact_point != RoadLink::ContactPoint::None)
             {
-                const LaneSection& lanesec = s_lanesec_iter->second;
-                const LaneSection* next_lanesec = nullptr;
-                const Road*        next_lanesecs_road = nullptr;
-
-                if (find_successor && std::next(s_lanesec_iter) == road.s_to_lanesection.end())
+                auto next_road_iter = id_to_road.find(road_link.id);
+                if (next_road_iter != id_to_road.end())
                 {
-                    next_lanesec = &next_road_contact_lanesec; // take next road to find successor
-                    next_lanesecs_road = &next_road;
+                    const Road& next_road = next_road_iter->second;
+                    lanesection = (road_link.contact_point == RoadLink::ContactPoint::Start) ? next_road.s_to_lanesection.begin()->second
+                                                                                             : next_road.s_to_lanesection.rbegin()->second;
                 }
-                else if (!find_successor && s_lanesec_iter == road.s_to_lanesection.begin())
-                {
-                    next_lanesec = &next_road_contact_lanesec; // take prev. road to find predecessor
-                    next_lanesecs_road = &next_road;
-                }
-                else
-                {
-                    next_lanesec = find_successor ? &(std::next(s_lanesec_iter)->second) : &(std::prev(s_lanesec_iter)->second);
-                    next_lanesecs_road = &road;
-                }
+            }
+        }
 
-                for (const auto& id_lane : lanesec.id_to_lane)
-                {
-                    const Lane& lane = id_lane.second;
-                    const int   next_lane_id = find_successor ? lane.successor : lane.predecessor;
-                    if (next_lane_id == 0)
-                        continue;
+        return lanesection;
+    };
 
-                    auto next_lane_iter = next_lanesec->id_to_lane.find(next_lane_id);
-                    if (next_lane_iter == next_lanesec->id_to_lane.end())
-                        continue;
-                    const Lane& next_lane = next_lane_iter->second;
+    // Lambda to find connecting lane
+    auto get_connecting_lane = [&](const Lane& lane, bool predecessors, const std::optional<LaneSection>& target_lanesection) -> std::optional<Lane>
+    {
+        if (target_lanesection)
+        {
+            std::optional<int> target_lane_id = predecessors ? lane.predecessor : lane.successor;
+            if (target_lane_id)
+            {
+                auto it = target_lanesection->id_to_lane.find(target_lane_id.value());
+                if (it != target_lanesection->id_to_lane.end())
+                    return it->second;
+            }
+        }
+        return std::nullopt;
+    };
 
-                    const Lane&        from_lane = find_successor ? lane : next_lane;
-                    const LaneSection& from_lanesection = find_successor ? lanesec : *next_lanesec;
-                    const Road&        from_road = find_successor ? road : *next_lanesecs_road;
+    // Lambda to add an edge to the graph
+    auto add_edge_to_graph = [&](const std::optional<LaneKey>& from, const std::optional<LaneKey>& to, const Road& road)
+    {
+        if (from && to)
+        {
+            double lane_length = road.get_lanesection_length(from->lanesection_s0);
+            routing_graph.add_edge(RoutingGraphEdge(*from, *to, lane_length));
+        }
+    };
 
-                    const Lane&        to_lane = find_successor ? next_lane : lane;
-                    const LaneSection& to_lanesection = find_successor ? *next_lanesec : lanesec;
-                    const Road&        to_road = find_successor ? *next_lanesecs_road : road;
+    // Lambda to process a single lane
+    auto process_lane = [&](const Road& road, const LaneSection& lanesec, const Lane& lane)
+    {
+        bool lane_follows_road_direction = lane.key.lane_id < 0;
 
-                    const LaneKey from(from_road.id, from_lanesection.s0, from_lane.id);
-                    const LaneKey to(to_road.id, to_lanesection.s0, to_lane.id);
-                    const double  lane_length = road.get_lanesection_length(from_lanesection);
-                    routing_graph.add_edge(RoutingGraphEdge(from, to, lane_length));
-                }
+        auto prev_lanesection = get_adjacent_lanesection(road, lanesec, true);
+        auto next_lanesection = get_adjacent_lanesection(road, lanesec, false);
+
+        std::optional<Lane> predecessor =
+            get_connecting_lane(lane, lane_follows_road_direction, lane_follows_road_direction ? prev_lanesection : next_lanesection);
+
+        std::optional<Lane> successor =
+            get_connecting_lane(lane, !lane_follows_road_direction, lane_follows_road_direction ? next_lanesection : prev_lanesection);
+
+        add_edge_to_graph(predecessor ? std::optional<LaneKey>(predecessor->key) : std::nullopt, lane.key, road);
+        add_edge_to_graph(std::optional<LaneKey>(lane.key), successor ? std::optional<LaneKey>(successor->key) : std::nullopt, road);
+    };
+
+    // Parse roads
+    for (const auto& id_road : id_to_road)
+    {
+        const Road& road = id_road.second;
+        for (const auto& s_lanesection : road.s_to_lanesection)
+        {
+            const LaneSection& lanesec = s_lanesection.second;
+            for (const auto& id_lane : lanesec.id_to_lane)
+            {
+                process_lane(road, lanesec, id_lane.second);
             }
         }
     }
 
-    /* parse junctions */
-    for (const auto& id_junc : this->id_to_junction)
+    // Lambda to process a single junction
+    auto process_junction = [&](const Junction& junction)
     {
-        for (const auto& id_conn : id_junc.second.id_to_connection)
+        for (const auto& id_conn : junction.id_to_connection)
         {
             const JunctionConnection& conn = id_conn.second;
 
-            auto incoming_road_iter = this->id_to_road.find(conn.incoming_road);
-            auto connecting_road_iter = this->id_to_road.find(conn.connecting_road);
-            if (incoming_road_iter == this->id_to_road.end() || connecting_road_iter == this->id_to_road.end())
+            auto incoming_road_iter = id_to_road.find(conn.incoming_road);
+            auto connecting_road_iter = id_to_road.find(conn.connecting_road);
+            if (incoming_road_iter == id_to_road.end() || connecting_road_iter == id_to_road.end())
                 continue;
+
             const Road& incoming_road = incoming_road_iter->second;
             const Road& connecting_road = connecting_road_iter->second;
 
-            const bool is_succ_junc = incoming_road.successor.type == RoadLink::Type_Junction && incoming_road.successor.id == id_junc.first;
-            const bool is_pred_junc = incoming_road.predecessor.type == RoadLink::Type_Junction && incoming_road.predecessor.id == id_junc.first;
-            if (!is_succ_junc && !is_pred_junc)
-                continue;
-
             const LaneSection& incoming_lanesec =
-                is_succ_junc ? incoming_road.s_to_lanesection.rbegin()->second : incoming_road.s_to_lanesection.begin()->second;
-            const LaneSection& connecting_lanesec = (conn.contact_point == JunctionConnection::ContactPoint_Start)
+                (incoming_road.successor.type == RoadLink::Type::Junction && incoming_road.successor.id == junction.id)
+                    ? incoming_road.s_to_lanesection.rbegin()->second
+                    : incoming_road.s_to_lanesection.begin()->second;
+
+            const LaneSection& connecting_lanesec = (conn.contact_point == JunctionConnection::ContactPoint::Start)
                                                         ? connecting_road.s_to_lanesection.begin()->second
                                                         : connecting_road.s_to_lanesection.rbegin()->second;
+
             for (const JunctionLaneLink& lane_link : conn.lane_links)
             {
                 if (lane_link.from == 0 || lane_link.to == 0)
                     continue;
+
                 auto from_lane_iter = incoming_lanesec.id_to_lane.find(lane_link.from);
                 auto to_lane_iter = connecting_lanesec.id_to_lane.find(lane_link.to);
+
                 if (from_lane_iter == incoming_lanesec.id_to_lane.end() || to_lane_iter == connecting_lanesec.id_to_lane.end())
                     continue;
-                const Lane& from_lane = from_lane_iter->second;
-                const Lane& to_lane = to_lane_iter->second;
 
-                const LaneKey from(incoming_road.id, incoming_lanesec.s0, from_lane.id);
-                const LaneKey to(connecting_road.id, connecting_lanesec.s0, to_lane.id);
-                const double  lane_length = incoming_road.get_lanesection_length(incoming_lanesec);
+                const LaneKey from(incoming_road.id, incoming_lanesec.s0, from_lane_iter->second.id);
+                const LaneKey to(connecting_road.id, connecting_lanesec.s0, to_lane_iter->second.id);
+                double        lane_length = incoming_road.get_lanesection_length(incoming_lanesec);
+
                 routing_graph.add_edge(RoutingGraphEdge(from, to, lane_length));
             }
         }
+    };
+
+    // Parse junctions
+    for (const auto& id_junc : id_to_junction)
+    {
+        process_junction(id_junc.second);
     }
 
     return routing_graph;

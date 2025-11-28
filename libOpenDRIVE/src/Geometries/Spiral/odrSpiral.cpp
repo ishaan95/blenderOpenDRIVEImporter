@@ -35,9 +35,11 @@
  */
 
 /* ====== INCLUSIONS ====== */
-#include <stdio.h>
-#define _USE_MATH_DEFINES
 #include <math.h>
+#include <stdio.h>
+
+namespace odr
+{
 
 /* ====== LOCAL VARIABLES ====== */
 
@@ -241,3 +243,5 @@ void odrSpiral(double s, double cDot, double* x, double* y, double* t)
 
     *t = s * s * cDot * 0.5;
 }
+
+}; // namespace odr

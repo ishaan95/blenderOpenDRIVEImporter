@@ -5,7 +5,7 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 project(libOpenDrive VERSION 0.3.0 DESCRIPTION ".xodr library")
-set(CMAKE_CXX_STANDARD 14)
+set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED True)
 
 set(CMAKE_CXX_FLAGS "-Wall")
@@ -18,7 +18,11 @@ else()
 set(CMAKE_CXX_FLAGS_DEBUG "-g")
 endif()
 
-include_directories(include)
+include_directories(
+    include
+    thirdparty
+    thirdparty/pugixml 
+)
 include_directories(thirdparty)
 
 add_library(OpenDrive SHARED
@@ -39,6 +43,7 @@ add_library(OpenDrive SHARED
     src/RoadMark.cpp
     src/RoadNetworkMesh.cpp
     src/RoadObject.cpp
+    src/RoadSignal.cpp 
     src/RoutingGraph.cpp
     thirdparty/pugixml/pugixml.cpp
 )

@@ -1,7 +1,7 @@
 #pragma once
+#include "LaneValidityRecord.h"
 #include "Math.hpp"
 #include "Mesh.h"
-#include "XmlNode.h"
 
 #include <string>
 #include <vector>
@@ -9,7 +9,7 @@
 namespace odr
 {
 
-struct RoadObjectRepeat : public XmlNode
+struct RoadObjectRepeat
 {
     RoadObjectRepeat(double s0,
                      double length,
@@ -36,13 +36,13 @@ struct RoadObjectRepeat : public XmlNode
     double z_offset_end = 0;
 };
 
-struct RoadObjectCorner : public XmlNode
+struct RoadObjectCorner
 {
-    enum Type
+    enum class Type
     {
-        Type_Local_RelZ, // z relative to road’s reference line
-        Type_Local_AbsZ, // absolute z value
-        Type_Road
+        Local_RelZ, // z relative to road’s reference line
+        Local_AbsZ, // absolute z value
+        Road
     };
 
     RoadObjectCorner(int id, Vec3D pt, double height, Type type);
@@ -50,10 +50,10 @@ struct RoadObjectCorner : public XmlNode
     int    id = 0;
     Vec3D  pt;
     double height = 0;
-    Type   type = Type_Road;
+    Type   type = Type::Road;
 };
 
-struct RoadObjectOutline : public XmlNode
+struct RoadObjectOutline
 {
     RoadObjectOutline(int id, std::string fill_type, std::string lane_type, bool outer, bool closed);
 
@@ -66,7 +66,7 @@ struct RoadObjectOutline : public XmlNode
     std::vector<RoadObjectCorner> outline;
 };
 
-struct RoadObject : public XmlNode
+struct RoadObject
 {
     RoadObject(std::string road_id,
                std::string id,
@@ -111,8 +111,9 @@ struct RoadObject : public XmlNode
     double roll = 0;
     bool   is_dynamic = false;
 
-    std::vector<RoadObjectRepeat>  repeats;
-    std::vector<RoadObjectOutline> outlines;
+    std::vector<RoadObjectRepeat>   repeats;
+    std::vector<RoadObjectOutline>  outlines;
+    std::vector<LaneValidityRecord> lane_validities;
 };
 
 } // namespace odr

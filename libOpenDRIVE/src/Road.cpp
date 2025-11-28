@@ -1,10 +1,12 @@
 #include "Road.h"
+#include "Fmt.hpp"
 #include "Lane.h"
 #include "RefLine.h"
 #include "RoadMark.h"
 #include "Utils.hpp"
 
-#include "earcut/earcut.hpp"
+#include "earcut.hpp"
+#include "pugixml.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13,13 +15,12 @@
 #include <cstdint>
 #include <iterator>
 #include <limits>
-#include <sstream>
 #include <stdexcept>
-#include <type_traits>
 #include <utility>
 
 namespace odr
 {
+
 double Crossfall::get_crossfall(const double s, const bool on_left_side) const
 {
     if (this->s0_to_poly.size() > 0)
@@ -28,13 +29,13 @@ double Crossfall::get_crossfall(const double s, const bool on_left_side) const
         if (target_poly_iter != this->s0_to_poly.begin())
             target_poly_iter--;
 
-        Side side = Side_Both; // applicable side of the road
+        Side side = Side::Both; // applicable side of the road
         if (this->sides.find(target_poly_iter->first) != this->sides.end())
             side = this->sides.at(target_poly_iter->first);
 
-        if (on_left_side && side == Side_Right)
+        if (on_left_side && side == Side::Right)
             return 0;
-        else if (!on_left_side && side == Side_Left)
+        else if (!on_left_side && side == Side::Left)
             return 0;
 
         return target_poly_iter->second.get(s);
@@ -49,12 +50,22 @@ RoadNeighbor::RoadNeighbor(std::string id, std::string side, std::string directi
 
 SpeedRecord::SpeedRecord(std::string max, std::string unit) : max(max), unit(unit) {}
 
-std::vector<LaneSection> Road::get_lanesections() const { return get_map_values(this->s_to_lanesection); }
+std::vector<LaneSection> Road::get_lanesections() const
+{
+    return get_map_values(this->s_to_lanesection);
+}
+std::vector<RoadObject> Road::get_road_objects() const
+{
+    return get_map_values(this->id_to_object);
+}
 
-std::vector<RoadObject> Road::get_road_objects() const { return get_map_values(this->id_to_object); }
+std::vector<RoadSignal> Road::get_road_signals() const
+{
+    return get_map_values(this->id_to_signal);
+}
 
-Road::Road(std::string id, double length, std::string junction, std::string name) :
-    length(length), id(id), junction(junction), name(name), ref_line(id, length)
+Road::Road(std::string id, double length, std::string junction, std::string name, bool left_hand_traffic) :
+    length(length), id(id), junction(junction), name(name), left_hand_traffic(left_hand_traffic), ref_line(length)
 {
 }
 
@@ -82,7 +93,10 @@ LaneSection Road::get_lanesection(const double s) const
     return this->s_to_lanesection.at(lanesec_s0);
 }
 
-double Road::get_lanesection_end(const LaneSection& lanesection) const { return this->get_lanesection_end(lanesection.s0); }
+double Road::get_lanesection_end(const LaneSection& lanesection) const
+{
+    return this->get_lanesection_end(lanesection.s0);
+}
 
 double Road::get_lanesection_end(const double lanesection_s0) const
 {
@@ -137,18 +151,26 @@ Vec3D Road::get_xyz(const double s, const double t, const double h, Vec3D* _e_s,
 
 Vec3D Road::get_surface_pt(double s, const double t, Vec3D* vn) const
 {
-    CHECK_AND_REPAIR(s >= 0, "s < 0", s = 0);
-    CHECK_AND_REPAIR(s <= this->length, "s > Road::length", s = this->length);
+    odr::check_and_repair(
+        s >= 0, [&]() { s = 0; }, "Road #%s: get_surface_pt for s < 0 invalid (s=%f), getting for s=0", this->id.c_str(), s);
+    odr::check_and_repair(
+        s <= this->length,
+        [&]() { s = this->length; },
+        "Road #%s: get_surface_pt for s > length invalid (s=%f, length=%f), getting for s=length",
+        this->id.c_str(),
+        s,
+        this->length);
 
     const double lanesection_s0 = this->get_lanesection_s0(s);
     if (std::isnan(lanesection_s0))
     {
-        throw std::runtime_error(string_format("cannot get road surface pt, no lane section for s %.3f, road length: %.3f", s, this->length));
+        throw std::runtime_error(strfmt("cannot get road surface pt, no lane section for s %.3f, road length: %.3f", s, this->length));
     }
 
     const LaneSection& lanesection = this->s_to_lanesection.at(lanesection_s0);
-    const Lane&        lane = lanesection.id_to_lane.at(lanesection.get_lane_id(s, t));
-    const double       t_inner_brdr = lane.inner_border.get(s);
+    const Lane&        lane = lanesection.get_lane(s, t);
+    const Lane&        inner_neighbor_lane = lanesection.get_lane(next_towards_zero(lane.id));
+    const double       t_inner_brdr = inner_neighbor_lane.outer_border.get(s);
     double             h_t = 0;
 
     if (lane.level)
@@ -197,8 +219,15 @@ Road::approximate_lane_border_linear(const Lane& lane, const double s_start, con
 {
     std::set<double> s_vals = this->ref_line.approximate_linear(eps, s_start, s_end);
 
-    const CubicSpline& border = outer ? lane.outer_border : lane.inner_border;
-    std::set<double>   s_vals_brdr = border.approximate_linear(eps, s_start, s_end);
+    CubicSpline border = lane.outer_border;
+    if (!outer)
+    {
+        const LaneSection& lanesection = this->s_to_lanesection.at(lane.key.lanesection_s0);
+        const Lane&        inner_neighbor_lane = lanesection.get_lane(next_towards_zero(lane.id));
+        border = inner_neighbor_lane.outer_border;
+    }
+
+    std::set<double> s_vals_brdr = border.approximate_linear(eps, s_start, s_end);
     s_vals.insert(s_vals_brdr.begin(), s_vals_brdr.end());
 
     std::set<double> s_vals_lane_height = get_map_keys(lane.s_to_height_offset);
@@ -214,17 +243,27 @@ Road::approximate_lane_border_linear(const Lane& lane, const double s_start, con
 std::set<double> Road::approximate_lane_border_linear(const Lane& lane, const double eps, const bool outer) const
 {
     const double s_end = this->get_lanesection_end(lane.key.lanesection_s0);
-    return this->approximate_lane_border_linear(lane, lane.key.lanesection_s0, s_end, outer);
+    return this->approximate_lane_border_linear(lane, lane.key.lanesection_s0, s_end, eps, outer);
 }
 
 Line3D Road::get_lane_border_line(const Lane& lane, const double s_start, const double s_end, const double eps, const bool outer) const
 {
     std::set<double> s_vals = this->approximate_lane_border_linear(lane, s_start, s_end, eps, outer);
 
+    CubicSpline border = lane.outer_border;
+    if (!outer)
+    {
+        const LaneSection& lanesection = this->s_to_lanesection.at(lane.key.lanesection_s0);
+        const Lane&        inner_neighbor_lane = lanesection.get_lane(next_towards_zero(lane.id));
+        border = inner_neighbor_lane.outer_border;
+    }
+
     Line3D border_line;
     for (const double& s : s_vals)
     {
-        const double t = outer ? lane.outer_border.get(s) : lane.inner_border.get(s);
+        double t = border.get(s);
+        if (!outer)
+            t = std::nextafter(t, lane.outer_border.get(s)); // ensure t is not on lane boundary but within lane
         border_line.push_back(this->get_surface_pt(s, t));
     }
 
@@ -242,7 +281,10 @@ Mesh3D Road::get_lane_mesh(const Lane& lane, const double s_start, const double 
     std::set<double> s_vals = this->ref_line.approximate_linear(eps, s_start, s_end);
     std::set<double> s_vals_outer_brdr = lane.outer_border.approximate_linear(eps, s_start, s_end);
     s_vals.insert(s_vals_outer_brdr.begin(), s_vals_outer_brdr.end());
-    std::set<double> s_vals_inner_brdr = lane.inner_border.approximate_linear(eps, s_start, s_end);
+
+    const LaneSection& lanesection = this->s_to_lanesection.at(lane.key.lanesection_s0);
+    const Lane&        inner_neighbor_lane = lanesection.get_lane(next_towards_zero(lane.id));
+    std::set<double>   s_vals_inner_brdr = inner_neighbor_lane.outer_border.approximate_linear(eps, s_start, s_end);
     s_vals.insert(s_vals_inner_brdr.begin(), s_vals_inner_brdr.end());
     std::set<double> s_vals_lane_offset = this->lane_offset.approximate_linear(eps, s_start, s_end);
     s_vals.insert(s_vals_lane_offset.begin(), s_vals_lane_offset.end());
@@ -266,21 +308,22 @@ Mesh3D Road::get_lane_mesh(const Lane& lane, const double s_start, const double 
     Mesh3D out_mesh;
     for (const double& s : s_vals)
     {
-        Vec3D        vn_inner_brdr{0, 0, 0};
-        const double t_inner_brdr = lane.inner_border.get(s);
-        out_mesh.vertices.push_back(this->get_surface_pt(s, t_inner_brdr, &vn_inner_brdr));
-        out_mesh.normals.push_back(vn_inner_brdr);
-        out_mesh.st_coordinates.push_back({s, t_inner_brdr});
-
         Vec3D        vn_outer_brdr{0, 0, 0};
         const double t_outer_brdr = lane.outer_border.get(s);
         out_mesh.vertices.push_back(this->get_surface_pt(s, t_outer_brdr, &vn_outer_brdr));
         out_mesh.normals.push_back(vn_outer_brdr);
         out_mesh.st_coordinates.push_back({s, t_outer_brdr});
+
+        Vec3D        vn_inner_brdr{0, 0, 0};
+        const double t_inner_brdr =
+            std::nextafter(inner_neighbor_lane.outer_border.get(s), t_outer_brdr); // ensure t is not on lane boundary but within lane
+        out_mesh.vertices.push_back(this->get_surface_pt(s, t_inner_brdr, &vn_inner_brdr));
+        out_mesh.normals.push_back(vn_inner_brdr);
+        out_mesh.st_coordinates.push_back({s, t_inner_brdr});
     }
 
     const std::size_t num_pts = out_mesh.vertices.size();
-    const bool        ccw = lane.id > 0;
+    const bool        ccw = lane.id < 0;
     for (std::size_t idx = 3; idx < num_pts; idx += 2)
     {
         std::array<size_t, 6> indicies_patch;
@@ -333,13 +376,36 @@ Mesh3D Road::get_roadmark_mesh(const Lane& lane, const RoadMark& roadmark, const
     return out_mesh;
 }
 
+Mesh3D Road::get_road_signal_mesh(const RoadSignal& road_signal) const
+{
+    const Mat3D  rot_mat = EulerAnglesToMatrix<double>(road_signal.roll, road_signal.pitch, road_signal.hOffset);
+    const double s = road_signal.s0;
+    const double t = road_signal.t0;
+    const double z = road_signal.zOffset;
+    const double height = road_signal.height;
+    const double width = road_signal.width;
+    Mesh3D       road_signal_mesh;
+    road_signal_mesh = road_signal.get_box(width, 0.2, height);
+    Vec3D       e_s, e_t, e_h;
+    const Vec3D p0 = this->get_xyz(s, t, z, &e_s, &e_t, &e_h);
+    const Mat3D base_mat{{{e_s[0], e_t[0], e_h[0]}, {e_s[1], e_t[1], e_h[1]}, {e_s[2], e_t[2], e_h[2]}}};
+    for (Vec3D& pt_uvz : road_signal_mesh.vertices)
+    {
+        pt_uvz = MatVecMultiplication(rot_mat, pt_uvz);
+        pt_uvz = MatVecMultiplication(base_mat, pt_uvz);
+        pt_uvz = add(pt_uvz, p0);
+
+        road_signal_mesh.st_coordinates.push_back({s, t});
+    }
+    return road_signal_mesh;
+}
+
 Mesh3D Road::get_road_object_mesh(const RoadObject& road_object, const double eps) const
 {
     std::vector<RoadObjectRepeat> repeats_copy = road_object.repeats; // make copy to keep method const
     if (repeats_copy.empty() && road_object.outlines.empty())         // handle single object as 1 object repeat
     {
         RoadObjectRepeat rp(NAN, 0, 1, NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN);
-        rp.xml_node = this->xml_node;
         repeats_copy.push_back(rp);
     }
 
@@ -471,10 +537,10 @@ Mesh3D Road::get_road_object_mesh(const RoadObject& road_object, const double ep
             for (const RoadObjectCorner& corner : road_object_outline.outline)
             {
                 Vec3D pt_top;
-                if (corner.type == RoadObjectCorner::Type_Local_AbsZ || corner.type == RoadObjectCorner::Type_Local_RelZ)
+                if (corner.type == RoadObjectCorner::Type::Local_AbsZ || corner.type == RoadObjectCorner::Type::Local_RelZ)
                 {
                     pt_top = {corner.pt[0], corner.pt[1], corner.pt[2]};
-                    if (corner.type == RoadObjectCorner::Type_Local_AbsZ)
+                    if (corner.type == RoadObjectCorner::Type::Local_AbsZ)
                         pt_top[2] -= p0[2]; // make road relative
                     pt_top = add(pt_top, Vec3D{0, 0, corner.height});
                     pt_top = add(MatVecMultiplication(base_mat, MatVecMultiplication(rot_mat, pt_top)), p0);
@@ -493,10 +559,10 @@ Mesh3D Road::get_road_object_mesh(const RoadObject& road_object, const double ep
         for (const RoadObjectCorner& corner : road_object_outline.outline)
         {
             Vec3D pt_base;
-            if (corner.type == RoadObjectCorner::Type_Local_AbsZ || corner.type == RoadObjectCorner::Type_Local_RelZ)
+            if (corner.type == RoadObjectCorner::Type::Local_AbsZ || corner.type == RoadObjectCorner::Type::Local_RelZ)
             {
                 pt_base = {corner.pt[0], corner.pt[1], corner.pt[2]};
-                if (corner.type == RoadObjectCorner::Type_Local_AbsZ)
+                if (corner.type == RoadObjectCorner::Type::Local_AbsZ)
                     pt_base[2] -= p0[2]; // make road relative
                 pt_base = add(MatVecMultiplication(base_mat, MatVecMultiplication(rot_mat, pt_base)), p0);
             }

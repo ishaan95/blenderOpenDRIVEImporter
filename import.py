@@ -2,6 +2,19 @@ import bpy
 import sys
 import subprocess
 
+
+argv = sys.argv[sys.argv.index("--") + 1:]  # get arguments after --
+
+# Enable OBJ Import add-on
+bpy.ops.wm.addon_enable(module="io_scene_obj")
+
+# Import the OBJ
+bpy.ops.import_scene.obj(filepath=argv[0], axis_forward='X', axis_up='Z')
+bpy.ops.import_scene.obj(filepath=argv[1], axis_forward='X', axis_up='Z')
+
+# Optional: export as FBX
+bpy.ops.export_scene.fbx(filepath=argv[2], axis_forward='X', axis_up='Z')
+
 argv = sys.argv
 argv = argv[argv.index("--") + 1:]
 bpy.ops.import_scene.obj(filepath=argv[0], axis_forward='X', axis_up='Z')

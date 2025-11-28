@@ -1,8 +1,12 @@
 #include "RoadNetworkMesh.h"
 #include "Utils.hpp"
 
+#include <algorithm>
+#include <iterator>
+
 namespace odr
 {
+
 template<typename T>
 std::vector<size_t> get_outline_indices(const std::map<size_t, T>& start_indices, const std::size_t num_vertices)
 {
@@ -40,7 +44,10 @@ double LanesMesh::get_lanesec_s0(const std::size_t vert_idx) const
     return get_nearest_lower_val<size_t, double>(this->lanesec_start_indices, vert_idx);
 }
 
-int LanesMesh::get_lane_id(const std::size_t vert_idx) const { return get_nearest_lower_val<size_t, int>(this->lane_start_indices, vert_idx); }
+int LanesMesh::get_lane_id(const std::size_t vert_idx) const
+{
+    return get_nearest_lower_val<size_t, int>(this->lane_start_indices, vert_idx);
+}
 
 std::array<size_t, 2> RoadsMesh::get_idx_interval_road(const std::size_t vert_idx) const
 {
@@ -57,7 +64,10 @@ std::array<size_t, 2> LanesMesh::get_idx_interval_lane(const std::size_t vert_id
     return get_key_interval<size_t, int>(this->lane_start_indices, vert_idx, this->vertices.size());
 }
 
-std::vector<size_t> LanesMesh::get_lane_outline_indices() const { return get_outline_indices<int>(this->lane_start_indices, this->vertices.size()); }
+std::vector<size_t> LanesMesh::get_lane_outline_indices() const
+{
+    return get_outline_indices<int>(this->lane_start_indices, this->vertices.size());
+}
 
 std::string RoadmarksMesh::get_roadmark_type(const std::size_t vert_idx) const
 {
@@ -84,33 +94,23 @@ std::array<size_t, 2> RoadObjectsMesh::get_idx_interval_road_object(const std::s
     return get_key_interval<size_t, std::string>(this->road_object_start_indices, vert_idx, this->vertices.size());
 }
 
+std::string RoadSignalsMesh::get_road_signal_id(const std::size_t vert_idx) const
+{
+    return get_nearest_lower_val<size_t, std::string>(this->road_signal_start_indices, vert_idx);
+}
+
+std::array<size_t, 2> RoadSignalsMesh::get_idx_interval_signal(const std::size_t vert_idx) const
+{
+    return get_key_interval<size_t, std::string>(this->road_signal_start_indices, vert_idx, this->vertices.size());
+}
+
 Mesh3D RoadNetworkMesh::get_mesh() const
 {
     Mesh3D out_mesh;
     out_mesh.add_mesh(this->lanes_mesh);
     out_mesh.add_mesh(this->roadmarks_mesh);
     out_mesh.add_mesh(this->road_objects_mesh);
-    return out_mesh;
-}
-
-Mesh3D RoadNetworkMesh::get_roadmarks_mesh() const
-{
-    Mesh3D out_mesh;
-    out_mesh.add_mesh(this->roadmarks_mesh);
-    return out_mesh;
-}
-
-Mesh3D RoadNetworkMesh::get_roadobjects_mesh() const
-{
-    Mesh3D out_mesh;
-    out_mesh.add_mesh(this->road_objects_mesh);
-    return out_mesh;
-}
-
-Mesh3D RoadNetworkMesh::get_lanes_mesh() const
-{
-    Mesh3D out_mesh;
-    out_mesh.add_mesh(this->lanes_mesh);
+    out_mesh.add_mesh(this->road_signals_mesh);
     return out_mesh;
 }
 

@@ -1,14 +1,15 @@
 #pragma once
 #include "Geometries/CubicSpline.h"
 #include "RoadMark.h"
-#include "XmlNode.h"
 
 #include <cstddef>
 #include <functional>
 #include <map>
-#include <memory>
+#include <optional>
+#include <ostream>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace odr
@@ -30,9 +31,24 @@ struct LaneKey
     std::string road_id = "";
     double      lanesection_s0 = 0;
     int         lane_id = 0;
+
+    bool operator==(const LaneKey& other) const
+    {
+        return this->road_id == other.road_id && this->lanesection_s0 == other.lanesection_s0 && this->lane_id == other.lane_id;
+    }
+
+    bool operator!=(const LaneKey& other) const
+    {
+        return !(*this == other);
+    }
 };
 
-struct Lane : public XmlNode
+inline std::ostream& operator<<(std::ostream& os, const LaneKey& lk)
+{
+    return os << lk.to_string();
+}
+
+struct Lane
 {
     Lane(std::string road_id, double lanesection_s0, int id, bool level, std::string type);
 
@@ -41,13 +57,13 @@ struct Lane : public XmlNode
     LaneKey     key;
     int         id;
     bool        level = false;
-    int         predecessor = 0;
-    int         successor = 0;
     std::string type = "";
+
+    std::optional<int> predecessor;
+    std::optional<int> successor;
 
     CubicSpline lane_width;
     CubicSpline outer_border;
-    CubicSpline inner_border;
 
     std::map<double, HeightOffset> s_to_height_offset;
     std::set<RoadMarkGroup>        roadmark_groups;
